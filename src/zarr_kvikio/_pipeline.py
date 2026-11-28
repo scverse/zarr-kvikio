@@ -754,6 +754,8 @@ class _Entry:
     # Region mode: decoded bounding box of the selected part of the chunk, and its offset
     region: Any = None
     origin: tuple[int, ...] = ()
+    # Mixed rectangular shard: assembled shape and coordinates of the packed written tiles.
+    packed_tiles: tuple[tuple[int, ...], np.ndarray] | None = None
     # (destination, index, source) copies to do once everything is decoded
     copies: list[tuple[Any, Any, Any]] = field(default_factory=list)
 
@@ -822,9 +824,11 @@ def _read_group(
 
 
 def _held_bytes(entry: _Entry, pieces: list[_Piece]) -> int:
-    """Bytes an entry holds besides the output until it is scattered (with its `pieces`)."""
+    """Temporary bytes needed to fetch, decode, and scatter an entry."""
     held = sum(p.nbytes for p in pieces)  # (stored)
     held += sum((src if src.base is None else src.base).nbytes for *_, src in entry.copies)
+    if entry.packed_tiles is not None:
+        held += prod(entry.packed_tiles[0]) * entry.region.itemsize
     return held + (entry.region.nbytes if entry.region is not None else 0)
 
 
@@ -1391,7 +1395,16 @@ def _scatter(entry: _Entry, out: Any, drop_axes: tuple[int, ...]) -> GetResult:
         dest[index] = src
     if entry.region is not None:
         region = entry.region
-        if region.ndim == 4 and len(entry.origin) == 2:
+        if entry.packed_tiles is not None:
+            shape, coords = entry.packed_tiles
+            _, rows, cols = region.shape
+            filled = _array_module(out).full(shape, fill_value_or_default(entry.spec), region.dtype)
+            if len(coords):
+                nr, nc = shape[0] // rows, shape[1] // cols
+                grid = filled.reshape(nr, rows, nc, cols).transpose(0, 2, 1, 3)
+                grid[_index(tuple(coords.T), out)] = region
+            region = filled
+        elif region.ndim == 4 and len(entry.origin) == 2:
             nr, nc, rows, cols = region.shape
             region = region.transpose(0, 2, 1, 3).reshape(nr * rows, nc * cols)
         value = region[_index(_shift(entry.chunk_selection, entry.origin), out)]
@@ -1514,17 +1527,20 @@ def _plan_region(
         and len(stored_shape) == 2
         and all(isinstance(s, slice) and s.step == 1 for s in entry.chunk_selection)
         and region_shape[1] > stored_shape[1]
-        # The region path below needs no per-tile scratch for unwritten tiles.
-        and all((offset, nbytes) != (_MAX_UINT_64, _MAX_UINT_64) for _, offset, nbytes in stored)
     ):
-        # A rectangular selection can decode directly into a single slab of contiguous tiles.
-        # Assemble the region in one copy after decoding, instead of one strided copy per tile.
+        # Pack only written tiles, then assemble the region in one assignment after decoding.
         rows, cols = stored_shape
-        tiles = entry.region = xp.empty(
-            (region_shape[0] // rows, region_shape[1] // cols, rows, cols), dtype
-        )
-        for (i, j), offset, nbytes in stored:
-            tile = tiles[(i - entry.origin[0]) // rows, (j - entry.origin[1]) // cols]
+        nr, nc = region_shape[0] // rows, region_shape[1] // cols
+        written = [tile for tile in stored if tile[1:] != (_MAX_UINT_64, _MAX_UINT_64)]
+        shape: tuple[int, ...] = (nr, nc, rows, cols)
+        if len(written) != len(stored):
+            shape = (len(written), rows, cols)
+            coords = np.array([start for start, *_ in written], dtype=np.intp).reshape(-1, 2)
+            entry.packed_tiles = region_shape, (coords - entry.origin) // stored_shape
+        entry.region = xp.empty(shape, dtype)
+        # _plan visits the rectangular tile grid in row-major order.
+        tiles = entry.region.reshape(len(written), rows, cols)
+        for tile, (_, offset, nbytes) in zip(tiles, written, strict=True):
             pieces.append(_Piece(path, offset, nbytes, _as_bytes(tile)))
         return
     entry.region = xp.empty(region_shape, dtype)

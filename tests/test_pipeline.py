@@ -216,25 +216,32 @@ def test_missing_chunks(tmp_path, fast_path_calls, shards):
 
 
 @pytest.mark.parametrize("compressors", [ZSTD, ()], ids=["zstd", "raw"])
-def test_rectangular_dense_tiles(tmp_path, compressors, read_path, monkeypatch):
+@pytest.mark.parametrize("written_tiles", [41, 1], ids=["one-missing", "one-written"])
+def test_rectangular_dense_tiles(tmp_path, compressors, read_path, monkeypatch, written_tiles):
     groups = []
     read_group = _pipeline._read_group
 
     def read(*args):
-        groups.append([entry.region.ndim for entry in args[1]])
+        groups.append([entry.region.shape for entry in args[1]])
         return read_group(*args)
 
     monkeypatch.setattr(_pipeline, "_read_group", read)
     zarr.config.set({"kvikio.max_decode_bytes": 256})
     data = rng.integers(0, 256, (43, 57), dtype=np.int32)
-    data[8:12, 5:10] = -1  # An unwritten inner tile inside the selection.
+    if written_tiles == 1:
+        data[:24, :35] = -1
+        data[8:12, 5:10] = 1
+    else:
+        data[8:12, 5:10] = -1
     path = tmp_path / "tiles.zarr"
     write(path, data, (4, 5), shards=(24, 35), compressors=compressors, fill_value=-1)
     selection = np.s_[3:43, 2:57]  # Cropped first tile and padded last tile in both dimensions.
     np.testing.assert_array_equal(read_gpu(path, selection), data[selection])
     if read_path == "gpu":
-        # Four one-shard groups. The shard with an unwritten tile skips the tile slab.
-        assert sorted(groups) == [[2], [4], [4], [4]]
+        # One shard per group. The mixed shard packs only its written tiles.
+        assert sorted(groups) == sorted(
+            [[(written_tiles, 4, 5)], [(6, 5, 4, 5)], [(5, 7, 4, 5)], [(5, 5, 4, 5)]]
+        )
 
 
 def test_corrupt_index(tmp_path):
