@@ -82,8 +82,9 @@ the settings of the process it runs in as they are then, except for `kvikio.deco
   of the whole process that KvikIO sets to 1 by default. Before each read with KvikIO, KvikIO's thread count is set to
   this if it differs (also if it was set with `kvikio.defaults.set`); `None` leaves it alone.
 - **`kvikio.max_decode_bytes`** (default 1 GiB): the most decoded bytes per nvCOMP call.
-  nvCOMP's batched zstd decode needs about **3.2× the decoded size as scratch space**,
-  and its codec keeps that memory for reuse, so this bounds the device memory held (≈3.4 GB by default).
+  The nvCOMP Python codec keeps about **3.2× the decoded size as scratch space** for reuse (≈3.4 GB by default).
+  The native batched Zstd path reserves 1.5× nvCOMP's workspace estimate and retries with smaller batches
+  if that allocation fails.
   Each call also costs a few milliseconds, so a larger limit speeds up very large reads.
   Sharded 2-D reads also use this limit to group temporary tile buffers. A single shard selection can exceed it.
   Other reads can group up to twice the output size when that is larger.

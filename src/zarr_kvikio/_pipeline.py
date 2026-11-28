@@ -1514,6 +1514,8 @@ def _plan_region(
         and len(stored_shape) == 2
         and all(isinstance(s, slice) and s.step == 1 for s in entry.chunk_selection)
         and region_shape[1] > stored_shape[1]
+        # The region path below needs no per-tile scratch for unwritten tiles.
+        and all((offset, nbytes) != (_MAX_UINT_64, _MAX_UINT_64) for _, offset, nbytes in stored)
     ):
         # A rectangular selection can decode directly into a single slab of contiguous tiles.
         # Assemble the region in one copy after decoding, instead of one strided copy per tile.
@@ -1523,10 +1525,7 @@ def _plan_region(
         )
         for (i, j), offset, nbytes in stored:
             tile = tiles[(i - entry.origin[0]) // rows, (j - entry.origin[1]) // cols]
-            if (offset, nbytes) == (_MAX_UINT_64, _MAX_UINT_64):
-                tile[...] = fill
-            else:
-                pieces.append(_Piece(path, offset, nbytes, _as_bytes(tile)))
+            pieces.append(_Piece(path, offset, nbytes, _as_bytes(tile)))
         return
     entry.region = xp.empty(region_shape, dtype)
     for start, offset, nbytes in stored:

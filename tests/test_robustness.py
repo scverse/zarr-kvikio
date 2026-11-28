@@ -769,17 +769,22 @@ def test_batched_zstd_checks_actual_lengths_and_returns_slot(monkeypatch):
     zarr_kvikio.release_memory()
 
 
-@pytest.mark.parametrize("error,batches", [(MemoryError, [7, 3, 1]), (ValueError, [7])])
-def test_batched_zstd_workspace_allocation_failure(monkeypatch, error, batches):
+@pytest.mark.parametrize(
+    "error,batches,allocations",
+    [(MemoryError, [7, 3, 1], [266, 260, 257]), (ValueError, [7], [266])],
+)
+def test_batched_zstd_workspace_allocation_failure(monkeypatch, error, batches, allocations):
     from zarr_kvikio import _zstd
 
-    queries = []
+    queries, attempts = [], []
 
-    def query(batch, *args):
+    def query(batch, _frame_bytes, _opts, result, _total_bytes):
         queries.append(batch)
+        result._obj.value = batch
         return 0
 
-    def fail(*args):
+    def fail(size, _dtype):
+        attempts.append(size)
         raise error("workspace unavailable")
 
     monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(empty=fail, uint8=np.uint8))
@@ -795,6 +800,7 @@ def test_batched_zstd_workspace_allocation_failure(monkeypatch, error, batches):
             None,
         )
     assert queries == batches
+    assert attempts == allocations
 
 
 @needs_gpu
@@ -804,15 +810,22 @@ def test_batched_zstd_decodes_every_frame_after_workspace_retry(monkeypatch):
     lib = _zstd.batch_api(cp.cuda.Device().id)
     if lib is None:
         pytest.skip("needs the nvCOMP 5 batched Zstd C API")
-    values = np.arange(7 * 32, dtype=np.uint8).reshape(7, 32)
-    frames = [numcodecs.Zstd().encode(row) for row in values]
+    elements = 1 << 16
+    values = np.arange(7 * elements, dtype=np.uint32).reshape(7, elements).view(np.uint8)
+    codec = numcodecs.Zstd(level=19)
+    frames = [codec.encode(row) for row in values]
     sizes = np.array(list(map(len, frames)), dtype=np.uintp)
     stored = cp.asarray(np.frombuffer(b"".join(frames), np.uint8))
     sources = stored.data.ptr + sizes.cumsum() - sizes
     out = cp.empty(values.shape, cp.uint8)
     targets = out.data.ptr + np.arange(len(frames), dtype=np.uintp) * values.shape[1]
     allocate = cp.empty
-    attempts = []
+    native_decode = lib.nvcompBatchedZstdDecompressAsync
+    attempts, launches = [], []
+
+    def launch(src, sizes, capacities, actual, batch, scratch, workspace_bytes, *args):
+        launches.append((batch, workspace_bytes))
+        return native_decode(src, sizes, capacities, actual, batch, scratch, workspace_bytes, *args)
 
     def constrained(shape, dtype=float, *args, **kwargs):
         if dtype == cp.uint8 and isinstance(shape, int):
@@ -822,10 +835,13 @@ def test_batched_zstd_decodes_every_frame_after_workspace_retry(monkeypatch):
         return allocate(shape, dtype, *args, **kwargs)
 
     monkeypatch.setattr(cp, "empty", constrained)
+    monkeypatch.setattr(lib, "nvcompBatchedZstdDecompressAsync", launch)
     _zstd.decode(
         lib, sources, sizes, targets, values.shape[1], values.nbytes, cp.cuda.get_current_stream()
     )
     assert len(attempts) == 2
+    workspace_bytes = attempts[-1] - 255
+    assert launches == [(3, workspace_bytes), (3, workspace_bytes), (1, workspace_bytes)]
     np.testing.assert_array_equal(out.get(), values)
 
 

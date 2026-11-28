@@ -61,8 +61,10 @@ def decode(
         )
         if status:
             raise RuntimeError(f"nvCOMP Zstd workspace query returned {status}")
+        # nvCOMP 5's async query can underestimate scratch for high-compression Zstd frames.
+        workspace_bytes = (3 * required.value + 1) // 2
         try:
-            workspace = cp.empty(required.value + 255, cp.uint8)
+            workspace = cp.empty(workspace_bytes + 255, cp.uint8)
             break
         except MemoryError:
             if batch == 1:
@@ -85,7 +87,7 @@ def decode(
                 actual.data.ptr,
                 n,
                 scratch,
-                required.value,
+                workspace_bytes,
                 dst,
                 _Options(),
                 statuses.data.ptr,

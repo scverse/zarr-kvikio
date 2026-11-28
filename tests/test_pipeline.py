@@ -221,7 +221,7 @@ def test_rectangular_dense_tiles(tmp_path, compressors, read_path, monkeypatch):
     read_group = _pipeline._read_group
 
     def read(*args):
-        groups.append(len(args[1]))
+        groups.append([entry.region.ndim for entry in args[1]])
         return read_group(*args)
 
     monkeypatch.setattr(_pipeline, "_read_group", read)
@@ -233,7 +233,8 @@ def test_rectangular_dense_tiles(tmp_path, compressors, read_path, monkeypatch):
     selection = np.s_[3:43, 2:57]  # Cropped first tile and padded last tile in both dimensions.
     np.testing.assert_array_equal(read_gpu(path, selection), data[selection])
     if read_path == "gpu":
-        assert groups == [1] * 4  # Four shards, each larger than the temporary byte budget.
+        # Four one-shard groups. The shard with an unwritten tile skips the tile slab.
+        assert sorted(groups) == [[2], [4], [4], [4]]
 
 
 def test_corrupt_index(tmp_path):
