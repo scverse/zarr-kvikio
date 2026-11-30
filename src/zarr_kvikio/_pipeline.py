@@ -53,6 +53,7 @@ from zarr.core.chunk_utils import fill_value_or_default
 from zarr.core.codec_pipeline import BatchedCodecPipeline, FusedCodecPipeline
 from zarr.storage import LocalStore, StorePath
 
+from . import _zstd
 from ._config import HOST_PIPELINE_KEY, ZARR_DEFAULT_PIPELINE, require
 
 if TYPE_CHECKING:
@@ -604,6 +605,14 @@ def _pool(device_id: int) -> queue.Queue[tuple[Any, Any] | None]:
         return _pools[device_id]
 
 
+def _take_decoder(device_id: int) -> tuple[queue.Queue, tuple[Any, Any]]:
+    pool = _pool(device_id)
+    while (item := pool.get()) is None:  # Release dropped this pool while we were waiting.
+        pool.put(None)
+        pool = _pool(device_id)
+    return pool, item
+
+
 def _stream(device_id: int) -> Any:
     """A per-thread, per-device CUDA stream, after the work queued on the default stream so far."""
     import cupy as cp
@@ -649,10 +658,7 @@ def _decode_into(
             start, size = i, 0
         size += n
     groups.append((start, len(sizes)))
-    pool = _pool(device.id)
-    while (item := pool.get()) is None:  # the pool was released: pass that on, use the new one
-        pool.put(None)
-        pool = _pool(device.id)
+    pool, item = _take_decoder(device.id)
     codec, codec_stream = item
     del item
     decoded: list[Any] = []
@@ -748,8 +754,15 @@ class _Entry:
     # Region mode: decoded bounding box of the selected part of the chunk, and its offset
     region: Any = None
     origin: tuple[int, ...] = ()
+    # Mixed rectangular shard: assembled shape and coordinates of the packed written tiles.
+    packed_tiles: tuple[tuple[int, ...], np.ndarray] | None = None
     # (destination, index, source) copies to do once everything is decoded
     copies: list[tuple[Any, Any, Any]] = field(default_factory=list)
+
+    @property
+    def tiled(self) -> bool:
+        """Whether the 2-D region is stored as a slab of tiles before scatter."""
+        return len(self.origin) == 2 and self.region is not None and self.region.ndim > 2
 
 
 def _read_gpu(
@@ -759,9 +772,8 @@ def _read_gpu(
     out: Any,
     drop_axes: tuple[int, ...],
 ) -> tuple[GetResult, ...]:
-    # (a read holds about its output in temporaries anyway, and its stored bytes; splitting one
-    # up makes its nvCOMP calls less efficient)
-    limit = max(_max_decode_bytes(), 2 * out.nbytes)
+    tile_limit = _max_decode_bytes()
+    normal_limit = max(tile_limit, 2 * out.nbytes)
     results: list[GetResult] = []
     with out.device as device:
         stream = _stream(device.id)
@@ -769,17 +781,19 @@ def _read_gpu(
             pieces: list[_Piece] = []
             entries: list[_Entry] = []
             held = 0
+            group_limit = normal_limit
             for entry, path in zip(batch, paths, strict=True):
                 k = len(pieces)
                 planned = _plan(layout, entry, path, out, drop_axes=drop_axes, pieces=pieces)
-                # in groups holding at most about `limit` decoded bytes besides the output, e.g.
-                # for a column of a large matrix, which touches every chunk
+                entry_limit = tile_limit if planned.tiled else normal_limit
+                group_limit = min(group_limit, entry_limit)
                 n = _held_bytes(planned, pieces[k:])
-                if entries and held + n > limit:
+                if entries and held + n > group_limit:
                     _read_group(
                         layout, entries, pieces[:k], out, stream, device, drop_axes, results
                     )
                     entries, pieces, held = [], pieces[k:], 0
+                    group_limit = entry_limit
                 entries.append(planned)
                 held += n
             _read_group(layout, entries, pieces, out, stream, device, drop_axes, results)
@@ -800,6 +814,9 @@ def _read_group(
     _fetch(pieces)
     if layout.compressed and pieces:
         _decode(pieces, stream, device)
+        # Decoding has synchronized. Release the stored bytes before assembling the output.
+        for p in pieces:
+            p.data = None
     else:
         for p in pieces:
             if p.data.size != p.target.size:
@@ -812,10 +829,21 @@ def _read_group(
 
 
 def _held_bytes(entry: _Entry, pieces: list[_Piece]) -> int:
-    """Bytes an entry holds besides the output until it is scattered (with its `pieces`)."""
+    """Temporary bytes needed to fetch, decode, and scatter an entry."""
     held = sum(p.nbytes for p in pieces)  # (stored)
     held += sum((src if src.base is None else src.base).nbytes for *_, src in entry.copies)
-    return held + (entry.region.nbytes if entry.region is not None else 0)
+    region = entry.region
+    if region is None:
+        return held
+    held += region.nbytes
+    if entry.packed_tiles is not None:
+        held += prod(entry.packed_tiles[0]) * region.itemsize
+    elif entry.tiled:
+        nr, nc, rows, cols = region.shape
+        # Merging non-singleton tile axes after the transpose requires a copy.
+        if rows > 1 and nc > 1 and (nr > 1 or cols > 1):
+            held += region.nbytes
+    return held
 
 
 def _stored_chunk_bytes(layout: _Layout, spec: ArraySpec) -> int:
@@ -962,20 +990,47 @@ def _read_gpu_contiguous(
             plan.targets,
             temp.data.ptr + (-1 - plan.targets) * chunk_bytes,
         )
-        src_ptrs = (stored.data.ptr + positions).tolist()
-        _decode_into(
-            [_DevicePtr(p, s) for p, s in zip(src_ptrs, plan.sizes.tolist(), strict=True)],
-            [_DevicePtr(int(t), chunk_bytes) for t in targets.tolist()],
-            [chunk_bytes] * len(src_ptrs),
-            stream,
-            device,
-            check=False,
-        )
-        _check_frame_sizes(stored, positions, chunk_bytes)
+        _decode_contiguous(stored, positions, plan.sizes, targets, chunk_bytes, stream, device)
         for k, (a, b, out_a, out_b) in enumerate(plan.copies):
             out[out_a:out_b] = temp[k * n + a : k * n + b]
         stream.synchronize()
     return tuple(GetResult(status="present") for _ in batch)
+
+
+def _decode_contiguous(
+    stored: Any,
+    positions: np.ndarray,
+    sizes: np.ndarray,
+    targets: np.ndarray,
+    frame_bytes: int,
+    stream: Any,
+    device: Any,
+) -> None:
+    _check_frame_sizes(stored, positions, frame_bytes)
+    sources = stored.data.ptr + positions
+    # At larger frame counts, building a Python source and destination object per frame
+    # costs more than uploading the already planned pointer vectors.
+    if len(sizes) >= 32 and sizes.max() <= _NVCOMP_MAX_FRAME and (lib := _zstd.batch_api()):
+        pool, item = _take_decoder(device.id)
+        decode_stream = item[1]
+        try:
+            decode_stream.wait_event(stream.record())
+            with decode_stream:
+                _zstd.decode(
+                    lib, sources, sizes, targets, frame_bytes, _max_decode_bytes(), decode_stream
+                )
+        finally:
+            pool.put(item)
+            del item  # Keep nvCOMP objects out of exception tracebacks after release_memory().
+    else:
+        _decode_into(
+            [_DevicePtr(p, s) for p, s in zip(sources.tolist(), sizes.tolist(), strict=True)],
+            [_DevicePtr(t, frame_bytes) for t in targets.tolist()],
+            [frame_bytes] * len(sizes),
+            stream,
+            device,
+            check=False,
+        )
 
 
 @dataclass(slots=True)
@@ -1349,7 +1404,20 @@ def _scatter(entry: _Entry, out: Any, drop_axes: tuple[int, ...]) -> GetResult:
     for dest, index, src in entry.copies:
         dest[index] = src
     if entry.region is not None:
-        value = entry.region[_index(_shift(entry.chunk_selection, entry.origin), out)]
+        region = entry.region
+        if entry.packed_tiles is not None:
+            shape, coords = entry.packed_tiles
+            _, rows, cols = region.shape
+            filled = _array_module(out).full(shape, fill_value_or_default(entry.spec), region.dtype)
+            if len(coords):
+                nr, nc = shape[0] // rows, shape[1] // cols
+                grid = filled.reshape(nr, rows, nc, cols).transpose(0, 2, 1, 3)
+                grid[_index(tuple(coords.T), out)] = region
+            region = filled
+        elif entry.tiled:
+            nr, nc, rows, cols = region.shape
+            region = region.transpose(0, 2, 1, 3).reshape(nr * rows, nc * cols)
+        value = region[_index(_shift(entry.chunk_selection, entry.origin), out)]
         if drop_axes:
             value = value.squeeze(axis=drop_axes)
         out[_index(entry.out_selection, out)] = value
@@ -1464,6 +1532,27 @@ def _plan_region(
         int(hi) + c - o
         for hi, c, o in zip(starts.max(axis=0), stored_shape, entry.origin, strict=True)
     )
+    if (
+        _is_device_array(out)
+        and len(stored_shape) == 2
+        and all(isinstance(s, slice) and s.step == 1 for s in entry.chunk_selection)
+        and region_shape[1] > stored_shape[1]
+    ):
+        # Pack only written tiles, then assemble the region in one assignment after decoding.
+        rows, cols = stored_shape
+        nr, nc = region_shape[0] // rows, region_shape[1] // cols
+        written = [tile for tile in stored if tile[1:] != (_MAX_UINT_64, _MAX_UINT_64)]
+        shape: tuple[int, ...] = (nr, nc, rows, cols)
+        if len(written) != len(stored):
+            shape = (len(written), rows, cols)
+            coords = np.array([start for start, *_ in written], dtype=np.intp).reshape(-1, 2)
+            entry.packed_tiles = region_shape, (coords - entry.origin) // stored_shape
+        entry.region = xp.empty(shape, dtype)
+        # _plan visits the rectangular tile grid in row-major order.
+        tiles = entry.region.reshape(len(written), rows, cols)
+        for tile, (_, offset, nbytes) in zip(tiles, written, strict=True):
+            pieces.append(_Piece(path, offset, nbytes, _as_bytes(tile)))
+        return
     entry.region = xp.empty(region_shape, dtype)
     for start, offset, nbytes in stored:
         local = tuple(

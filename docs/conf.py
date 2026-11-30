@@ -33,6 +33,7 @@ intersphinx_mapping = intersphinx() | {
     "distributed": ("https://distributed.dask.org/en/stable/", None),
     "zarr": ("https://zarr.readthedocs.io/en/stable/", None),
 }
+intersphinx_mapping.pop("scipy", None)  # This project has no SciPy cross-references.
 exclude_patterns = [*DEFAULTS.exclude_patterns, "release-notes/[0-9]*.md", "release-notes/blank.md"]
 extlinks = {
     "issue": (f"{source_repository}/issues/%s", "issue%s"),

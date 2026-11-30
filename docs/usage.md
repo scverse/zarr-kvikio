@@ -81,12 +81,16 @@ the settings of the process it runs in as they are then, except for `kvikio.deco
 - **`kvikio.num_threads`** (default 8, or `KVIKIO_NTHREADS` if that is set): the threads KvikIO reads with, a setting
   of the whole process that KvikIO sets to 1 by default. Before each read with KvikIO, KvikIO's thread count is set to
   this if it differs (also if it was set with `kvikio.defaults.set`); `None` leaves it alone.
-- **`kvikio.max_decode_bytes`** (default 1 GiB): the most decoded bytes per nvCOMP call.
-  nvCOMP's batched zstd decode needs about **3.2× the decoded size as scratch space**,
-  and its codec keeps that memory for reuse, so this bounds the device memory held (≈3.4 GB by default).
+- **`kvikio.max_decode_bytes`** (default 1 GiB): the decoded-byte budget per nvCOMP call. A single frame can exceed it.
+  With nvCOMP 5.3, a full 1 GiB batch of 256 KiB frames left about 3.1 GiB cached per Python codec.
+  The same batch requests about 4.6 GiB (4.9 GB) of temporary scratch per concurrent native decoder,
+  including [NVIDIA's 1.5× sizing workaround](https://docs.nvidia.com/cuda/nvcomp/release_notes.html#nvcomp-5-3-0).
+  It retries with smaller batches if the scratch allocation fails. Cached Python scratch can remain
+  allocated during native decodes and is freed by `zarr_kvikio.release_memory()`.
   Each call also costs a few milliseconds, so a larger limit speeds up very large reads.
-  A read that decodes much more than it returns, e.g. a column of a large matrix (whose chunks it all decodes), does
-  so in parts holding about this many bytes (or twice its output's size, if larger) at once.
+  Rectangular 2-D reads that assemble multiple tile columns also use this limit to group temporary buffers.
+  A single shard selection can exceed it.
+  Other reads can group up to twice the output size when that is larger.
 - **`kvikio.min_bytes`** (default 1 MiB): reads that return fewer bytes are read and zstd-decoded on the CPU by
   zarr-kvikio itself and copied to the GPU at once, unless they decode at least that many bytes from 32 or more chunks
   (e.g. a column of a matrix).

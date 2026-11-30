@@ -215,6 +215,85 @@ def test_missing_chunks(tmp_path, fast_path_calls, shards):
     assert fast_path_calls
 
 
+@pytest.mark.parametrize("compressors", [ZSTD, ()], ids=["zstd", "raw"])
+@pytest.mark.parametrize("written_tiles", [41, 1], ids=["one-missing", "one-written"])
+def test_rectangular_dense_tiles(tmp_path, compressors, read_path, monkeypatch, written_tiles):
+    groups = []
+    read_group = _pipeline._read_group
+
+    def read(*args):
+        groups.append([entry.region.shape for entry in args[1]])
+        return read_group(*args)
+
+    monkeypatch.setattr(_pipeline, "_read_group", read)
+    zarr.config.set({"kvikio.max_decode_bytes": 256})
+    data = rng.integers(0, 256, (43, 57), dtype=np.int32)
+    if written_tiles == 1:
+        data[:24, :35] = -1
+        data[8:12, 5:10] = 1
+    else:
+        data[8:12, 5:10] = -1
+    path = tmp_path / "tiles.zarr"
+    write(path, data, (4, 5), shards=(24, 35), compressors=compressors, fill_value=-1)
+    selection = np.s_[3:43, 2:57]  # Cropped first tile and padded last tile in both dimensions.
+    np.testing.assert_array_equal(read_gpu(path, selection), data[selection])
+    if read_path == "gpu":
+        # One shard per group. The mixed shard packs only its written tiles.
+        assert sorted(groups) == sorted(
+            [[(written_tiles, 4, 5)], [(6, 5, 4, 5)], [(5, 7, 4, 5)], [(5, 5, 4, 5)]]
+        )
+
+
+@pytest.mark.parametrize("read_path", ["gpu"], indirect=True)
+@pytest.mark.parametrize(
+    "tile_grid, copies",
+    [
+        ((2, 4, 8, 8), True),
+        ((1, 4, 8, 8), True),
+        ((4, 4, 8, 1), True),
+        ((4, 4, 1, 8), False),
+        ((1, 4, 32, 1), False),
+    ],
+)
+def test_complete_tile_assembly_budget(tile_grid, copies):
+    nr, nc, rows, cols = tile_grid
+    tiles = cp.zeros(tile_grid, dtype=cp.int32)
+    shape = (nr * rows, nc * cols)
+    selection = tuple(slice(0, n) for n in shape)
+    out = cp.empty(shape, dtype=tiles.dtype)
+    entry = _pipeline._Entry(None, selection, selection, region=tiles, origin=(0, 0))
+
+    pool = cp.cuda.MemoryPool()
+    with cp.cuda.using_allocator(pool.malloc):
+        _pipeline._scatter(entry, out, ())
+        cp.cuda.get_current_stream().synchronize()
+
+    assembly_bytes = tiles.nbytes if copies else 0
+    assert pool.total_bytes() == assembly_bytes
+    assert _pipeline._held_bytes(entry, []) == tiles.nbytes + assembly_bytes
+
+
+@pytest.mark.parametrize("read_path", ["gpu"], indirect=True)
+@pytest.mark.parametrize(
+    "columns, how", [(slice(None, None, 2), "getitem"), ([0, 3, 5, 7], "oindex")]
+)
+def test_non_tiled_shards_share_read_groups(tmp_path, monkeypatch, columns, how):
+    group_sizes = []
+    read_group = _pipeline._read_group
+
+    def read(layout, entries, *args):
+        group_sizes.append(len(entries))
+        return read_group(layout, entries, *args)
+
+    monkeypatch.setattr(_pipeline, "_read_group", read)
+    zarr.config.set({"kvikio.max_decode_bytes": 1})
+    data = np.arange(32 * 8, dtype=np.int32).reshape(32, 8)
+    path = tmp_path / "array.zarr"
+    write(path, data, (2, 2), shards=(4, 8), compressors=())
+    np.testing.assert_array_equal(read_gpu(path, (slice(None), columns), how=how), data[:, columns])
+    assert max(group_sizes) > 1
+
+
 def test_corrupt_index(tmp_path):
     data = rng.random(100).astype("float32")
     write(tmp_path / "a.zarr", data, (10,), shards=(50,))
