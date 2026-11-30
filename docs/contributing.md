@@ -228,9 +228,10 @@ The CI job is defined in `.github/workflows/test.yaml`,
 however the single point of truth for CI jobs is the Hatch test matrix defined in `pyproject.toml`.
 This means that local testing via hatch and remote testing on CI tests against the same python versions and uses the same environments.
 
-GitHub’s runners have no GPU: the GPU tests (`.github/workflows/test-gpu.yaml`) run on a T4 through [cirun](https://cirun.io)
-for pushes to main, weekly, and for pull requests a maintainer labels `run-gpu-ci` (or `skip-gpu-ci`), which is removed
-after a run.
+The GPU tests run on a T4 through [cirun](https://cirun.io) for pushes to main and weekly.
+On a pull request, the required GPU check waits for a maintainer to choose a label.
+`run-gpu-ci` starts the tests and is removed after the run. `skip-gpu-ci` passes the check without starting a GPU runner,
+including when both labels are present.
 
 ## Publishing a release
 

@@ -15,8 +15,10 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # (pushes, weekly and manual runs don't cancel each other)
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.event_name) }}
+  # Opening and labeling a PR can trigger runs in either order. An unlabeled run must not cancel a decision.
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.event_name) }}-${{
+      contains(github.event.pull_request.labels.*.name, 'run-gpu-ci') || contains(github.event.pull_request.labels.*.name, 'skip-gpu-ci') }}
   cancel-in-progress: true
 
 permissions: {}
@@ -25,7 +27,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     outputs:
-      skip: ${{ steps.mode.outputs.skip }}
+      mode: ${{ steps.mode.outputs.mode }}
     steps:
       - name: Require a push to main, or the 'run-gpu-ci' or 'skip-gpu-ci' label
         id: mode
@@ -33,20 +35,19 @@ jobs:
           RUN: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-gpu-ci') }}
           SKIP: ${{ contains(github.event.pull_request.labels.*.name, 'skip-gpu-ci') }}
         run: |
-          if [[ "$RUN" == "true" ]]; then
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          elif [[ "$SKIP" == "true" ]]; then
+          if [[ "$SKIP" == "true" ]]; then
             echo "::notice::GPU tests skipped by the 'skip-gpu-ci' label."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+          elif [[ "$RUN" == "true" ]]; then
+            echo "mode=run" >> "$GITHUB_OUTPUT"
           else
-            echo "::error::GPU tests need a push to main, or the 'run-gpu-ci' or 'skip-gpu-ci' label."
-            exit 1
+            echo "::notice::Add 'run-gpu-ci' or 'skip-gpu-ci' to complete the required GPU check."
           fi
 
   test:
     name: Test (Python ${{ matrix.python }}, CUDA ${{ matrix.cuda }}${{ matrix.pre && ', pre-releases' || '' }})
     needs: check
-    if: needs.check.outputs.skip != 'true'
+    if: needs.check.outputs.mode == 'run'
     runs-on: cirun-aws-gpu-t4
     timeout-minutes: 30
     # (catches zarr releases that move its internals early; the weekly run fails visibly)
@@ -90,21 +91,21 @@ jobs:
           fail_ci_if_error: true
           use_oidc: true
 
-  # one check to require in branch protection
+  # Only an explicit PR decision publishes the check required by branch protection.
   gpu-tests-pass:
-    name: GPU tests pass
-    if: always()
+    name: ${{ needs.check.outputs.mode && 'GPU tests pass' || 'Awaiting GPU CI label' }}
+    if: always() && needs.check.outputs.mode != ''
     needs: [check, test]
     runs-on: ubuntu-latest
     steps:
       - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
         with:
-          allowed-skips: test
+          allowed-skips: ${{ needs.check.outputs.mode == 'skip' && 'test' || '' }}
           jobs: ${{ toJSON(needs) }}
 
   remove-label:
     name: Remove the 'run-gpu-ci' label
-    if: ${{ always() && github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-gpu-ci') }}
+    if: ${{ always() && needs.test.result != 'skipped' && github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-gpu-ci') }}
     needs: test
     runs-on: ubuntu-latest
     permissions:
