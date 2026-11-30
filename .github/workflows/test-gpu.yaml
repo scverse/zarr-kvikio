@@ -94,13 +94,13 @@ jobs:
   # Only an explicit PR decision publishes the check required by branch protection.
   gpu-tests-pass:
     name: ${{ needs.check.outputs.mode && 'GPU tests pass' || 'Awaiting GPU CI label' }}
-    if: always() && needs.check.outputs.mode != ''
+    if: always()
     needs: [check, test]
     runs-on: ubuntu-latest
     steps:
       - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
         with:
-          allowed-skips: ${{ needs.check.outputs.mode == 'skip' && 'test' || '' }}
+          allowed-skips: ${{ needs.check.outputs.mode != 'run' && 'test' || '' }}
           jobs: ${{ toJSON(needs) }}
 
   remove-label:
