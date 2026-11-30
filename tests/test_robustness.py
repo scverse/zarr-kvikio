@@ -715,9 +715,7 @@ if {fault}:
 def test_small_or_unsupported_zstd_batches_use_codec(monkeypatch, length, available):
     called = []
     monkeypatch.setattr(_pipeline, "_check_frame_sizes", lambda *args: None)
-    monkeypatch.setattr(
-        _pipeline._zstd, "batch_api", lambda device_id: object() if available else None
-    )
+    monkeypatch.setattr(_pipeline._zstd, "batch_api", lambda: object() if available else None)
     monkeypatch.setattr(_pipeline, "_decode_into", lambda *args, **kwargs: called.append(args))
     starts = np.arange(length, dtype=np.int64)
     _pipeline._decode_contiguous(
@@ -735,33 +733,53 @@ def test_small_or_unsupported_zstd_batches_use_codec(monkeypatch, length, availa
 
 
 @needs_gpu
-def test_batched_zstd_checks_actual_lengths_and_returns_slot(monkeypatch):
+def test_batched_zstd_reports_frame_errors_and_returns_slot(monkeypatch):
     from zarr_kvikio import _zstd
 
     device = cp.cuda.Device()
-    if _zstd.batch_api(device.id) is None:
+    lib = _zstd.batch_api()
+    if lib is None:
         pytest.skip("needs the nvCOMP 5 batched Zstd C API")
     zarr_kvikio.release_memory()
     zarr.config.set({"kvikio.max_decode_bytes": 7 * 256, "kvikio.decoders": 1})
-    # Suppress the independent header check to exercise nvCOMP's actual length for a valid
-    # shorter frame. Successful decoding afterwards also requires returning the sole slot.
+    # Bypass the header check to exercise nvCOMP's reported size for a valid shorter frame.
+    # Successful decoding afterwards requires returning the sole slot.
     monkeypatch.setattr(_pipeline, "_check_frame_sizes", lambda *args: None)
+    native_decode = lib.nvcompBatchedZstdDecompressAsync
+
+    def launch_with_failure(*args):
+        status = native_decode(*args)
+        if status == 0:
+            statuses_ptr, stream_ptr = args[-2:]
+            cp.cuda.runtime.memsetAsync(statuses_ptr, 1, 1, stream_ptr)
+        return status
+
     stream = cp.cuda.Stream(non_blocking=True)
     values = np.arange(256, dtype=np.uint8)
-    compressed = numcodecs.Zstd().encode(values)
+    codec = numcodecs.Zstd()
+    compressed = codec.encode(values)
     with stream:
-        for short in (True, False):
+        for short, inject_status, error in (
+            (True, False, "Zstd frame 31 decoded to 255 bytes, expected 256"),
+            (False, True, "Zstd frame 0 failed with nvCOMP status 1"),
+            (False, False, None),
+        ):
+            monkeypatch.setattr(
+                lib,
+                "nvcompBatchedZstdDecompressAsync",
+                launch_with_failure if inject_status else native_decode,
+            )
             frames = [compressed] * 32
             if short:
-                frames[-1] = numcodecs.Zstd().encode(values[:-1])
+                frames[-1] = codec.encode(values[:-1])
             sizes = np.array(list(map(len, frames)), np.int64)
             starts = np.cumsum(sizes) - sizes
             stored = cp.asarray(np.frombuffer(b"".join(frames), np.uint8))
             out = cp.empty((len(frames), len(values)), cp.uint8)
             targets = out.data.ptr + np.arange(len(frames)) * len(values)
             args = stored, starts, sizes, targets, len(values), stream, device
-            if short:
-                with pytest.raises(ValueError, match="expected size"):
+            if error is not None:
+                with pytest.raises(ValueError, match=error):
                     _pipeline._decode_contiguous(*args)
             else:
                 _pipeline._decode_contiguous(*args)
@@ -807,7 +825,7 @@ def test_batched_zstd_workspace_allocation_failure(monkeypatch, error, batches, 
 def test_batched_zstd_decodes_every_frame_after_workspace_retry(monkeypatch):
     from zarr_kvikio import _zstd
 
-    lib = _zstd.batch_api(cp.cuda.Device().id)
+    lib = _zstd.batch_api()
     if lib is None:
         pytest.skip("needs the nvCOMP 5 batched Zstd C API")
     elements = 1 << 16
@@ -869,4 +887,4 @@ def test_batched_zstd_requires_known_abi_and_unaligned_reads(
     )
     monkeypatch.setitem(sys.modules, "nvidia.libnvcomp", SimpleNamespace(load_library=lambda: lib))
     # Query the resolver directly without changing cached results for real GPUs.
-    assert _zstd.batch_api.__wrapped__(0) is (lib if available else None)
+    assert _zstd.batch_api.__wrapped__() is (lib if available else None)

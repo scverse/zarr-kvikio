@@ -759,6 +759,11 @@ class _Entry:
     # (destination, index, source) copies to do once everything is decoded
     copies: list[tuple[Any, Any, Any]] = field(default_factory=list)
 
+    @property
+    def tiled(self) -> bool:
+        """Whether the 2-D region is stored as a slab of tiles before scatter."""
+        return len(self.origin) == 2 and self.region is not None and self.region.ndim > 2
+
 
 def _read_gpu(
     layout: _Layout,
@@ -767,10 +772,8 @@ def _read_gpu(
     out: Any,
     drop_axes: tuple[int, ...],
 ) -> tuple[GetResult, ...]:
-    limit = _max_decode_bytes()
-    # A large dense output can occupy much of the device pool before its tiles are read.
-    if out.ndim != 2 or len(layout.inner_chunk_shape or ()) != 2:
-        limit = max(limit, 2 * out.nbytes)
+    tile_limit = _max_decode_bytes()
+    normal_limit = max(tile_limit, 2 * out.nbytes)
     results: list[GetResult] = []
     with out.device as device:
         stream = _stream(device.id)
@@ -778,17 +781,19 @@ def _read_gpu(
             pieces: list[_Piece] = []
             entries: list[_Entry] = []
             held = 0
+            group_limit = normal_limit
             for entry, path in zip(batch, paths, strict=True):
                 k = len(pieces)
                 planned = _plan(layout, entry, path, out, drop_axes=drop_axes, pieces=pieces)
-                # in groups holding at most about `limit` decoded bytes besides the output, e.g.
-                # for a column of a large matrix, which touches every chunk
+                entry_limit = tile_limit if planned.tiled else normal_limit
+                group_limit = min(group_limit, entry_limit)
                 n = _held_bytes(planned, pieces[k:])
-                if entries and held + n > limit:
+                if entries and held + n > group_limit:
                     _read_group(
                         layout, entries, pieces[:k], out, stream, device, drop_axes, results
                     )
                     entries, pieces, held = [], pieces[k:], 0
+                    group_limit = entry_limit
                 entries.append(planned)
                 held += n
             _read_group(layout, entries, pieces, out, stream, device, drop_axes, results)
@@ -827,9 +832,18 @@ def _held_bytes(entry: _Entry, pieces: list[_Piece]) -> int:
     """Temporary bytes needed to fetch, decode, and scatter an entry."""
     held = sum(p.nbytes for p in pieces)  # (stored)
     held += sum((src if src.base is None else src.base).nbytes for *_, src in entry.copies)
+    region = entry.region
+    if region is None:
+        return held
+    held += region.nbytes
     if entry.packed_tiles is not None:
-        held += prod(entry.packed_tiles[0]) * entry.region.itemsize
-    return held + (entry.region.nbytes if entry.region is not None else 0)
+        held += prod(entry.packed_tiles[0]) * region.itemsize
+    elif entry.tiled:
+        nr, nc, rows, cols = region.shape
+        # Merging non-singleton tile axes after the transpose requires a copy.
+        if rows > 1 and nc > 1 and (nr > 1 or cols > 1):
+            held += region.nbytes
+    return held
 
 
 def _stored_chunk_bytes(layout: _Layout, spec: ArraySpec) -> int:
@@ -996,11 +1010,7 @@ def _decode_contiguous(
     sources = stored.data.ptr + positions
     # At larger frame counts, building a Python source and destination object per frame
     # costs more than uploading the already planned pointer vectors.
-    if (
-        len(sizes) >= 32
-        and sizes.max() <= _NVCOMP_MAX_FRAME
-        and (lib := _zstd.batch_api(device.id))
-    ):
+    if len(sizes) >= 32 and sizes.max() <= _NVCOMP_MAX_FRAME and (lib := _zstd.batch_api()):
         pool, item = _take_decoder(device.id)
         decode_stream = item[1]
         try:
@@ -1404,7 +1414,7 @@ def _scatter(entry: _Entry, out: Any, drop_axes: tuple[int, ...]) -> GetResult:
                 grid = filled.reshape(nr, rows, nc, cols).transpose(0, 2, 1, 3)
                 grid[_index(tuple(coords.T), out)] = region
             region = filled
-        elif region.ndim == 4 and len(entry.origin) == 2:
+        elif entry.tiled:
             nr, nc, rows, cols = region.shape
             region = region.transpose(0, 2, 1, 3).reshape(nr * rows, nc * cols)
         value = region[_index(_shift(entry.chunk_selection, entry.origin), out)]

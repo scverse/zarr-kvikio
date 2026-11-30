@@ -244,6 +244,56 @@ def test_rectangular_dense_tiles(tmp_path, compressors, read_path, monkeypatch, 
         )
 
 
+@pytest.mark.parametrize("read_path", ["gpu"], indirect=True)
+@pytest.mark.parametrize(
+    "tile_grid, copies",
+    [
+        ((2, 4, 8, 8), True),
+        ((1, 4, 8, 8), True),
+        ((4, 4, 8, 1), True),
+        ((4, 4, 1, 8), False),
+        ((1, 4, 32, 1), False),
+    ],
+)
+def test_complete_tile_assembly_budget(tile_grid, copies):
+    nr, nc, rows, cols = tile_grid
+    tiles = cp.zeros(tile_grid, dtype=cp.int32)
+    shape = (nr * rows, nc * cols)
+    selection = tuple(slice(0, n) for n in shape)
+    out = cp.empty(shape, dtype=tiles.dtype)
+    entry = _pipeline._Entry(None, selection, selection, region=tiles, origin=(0, 0))
+
+    pool = cp.cuda.MemoryPool()
+    with cp.cuda.using_allocator(pool.malloc):
+        _pipeline._scatter(entry, out, ())
+        cp.cuda.get_current_stream().synchronize()
+
+    assembly_bytes = tiles.nbytes if copies else 0
+    assert pool.total_bytes() == assembly_bytes
+    assert _pipeline._held_bytes(entry, []) == tiles.nbytes + assembly_bytes
+
+
+@pytest.mark.parametrize("read_path", ["gpu"], indirect=True)
+@pytest.mark.parametrize(
+    "columns, how", [(slice(None, None, 2), "getitem"), ([0, 3, 5, 7], "oindex")]
+)
+def test_non_tiled_shards_share_read_groups(tmp_path, monkeypatch, columns, how):
+    group_sizes = []
+    read_group = _pipeline._read_group
+
+    def read(layout, entries, *args):
+        group_sizes.append(len(entries))
+        return read_group(layout, entries, *args)
+
+    monkeypatch.setattr(_pipeline, "_read_group", read)
+    zarr.config.set({"kvikio.max_decode_bytes": 1})
+    data = np.arange(32 * 8, dtype=np.int32).reshape(32, 8)
+    path = tmp_path / "array.zarr"
+    write(path, data, (2, 2), shards=(4, 8), compressors=())
+    np.testing.assert_array_equal(read_gpu(path, (slice(None), columns), how=how), data[:, columns])
+    assert max(group_sizes) > 1
+
+
 def test_corrupt_index(tmp_path):
     data = rng.random(100).astype("float32")
     write(tmp_path / "a.zarr", data, (10,), shards=(50,))

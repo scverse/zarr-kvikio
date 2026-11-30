@@ -16,8 +16,8 @@ class _Options(ct.Structure):
 
 
 @cache
-def batch_api(device_id: int) -> Any:
-    """Return a compatible nvCOMP library for the current device, or None."""
+def batch_api() -> Any:
+    """Return a compatible nvCOMP library, or None."""
     try:
         lib = importlib.import_module("nvidia.libnvcomp").load_library()
         ptr, size = ct.c_void_p, ct.c_size_t
@@ -61,7 +61,9 @@ def decode(
         )
         if status:
             raise RuntimeError(f"nvCOMP Zstd workspace query returned {status}")
-        # nvCOMP 5's async query can underestimate scratch for high-compression Zstd frames.
+        # nvCOMP 5 underestimates scratch for the level-19 frames in
+        # tests/test_robustness.py::test_batched_zstd_decodes_every_frame_after_workspace_retry.
+        # https://docs.nvidia.com/cuda/nvcomp/release_notes.html#nvcomp-5-3-0
         workspace_bytes = (3 * required.value + 1) // 2
         try:
             workspace = cp.empty(workspace_bytes + 255, cp.uint8)
@@ -96,7 +98,16 @@ def decode(
             if status:
                 raise RuntimeError(f"nvCOMP Zstd launch returned {status}")
             if bool(cp.any((statuses != 0) | (actual != frame_bytes))):
-                raise ValueError("a stored Zstd frame failed to decode to the expected size")
+                codes = statuses.get()
+                failed = np.flatnonzero(codes)
+                if failed.size:
+                    i = failed[0]
+                    raise ValueError(f"Zstd frame {start + i} failed with nvCOMP status {codes[i]}")
+                lengths = actual.get()
+                i = np.flatnonzero(lengths != frame_bytes)[0]
+                raise ValueError(
+                    f"Zstd frame {start + i} decoded to {lengths[i]} bytes, expected {frame_bytes}"
+                )
     finally:
         # All buffers above must outlive enqueued work, including when a later call fails.
         stream.synchronize()
