@@ -1010,14 +1010,14 @@ def _decode_contiguous(
     sources = stored.data.ptr + positions
     # At larger frame counts, building a Python source and destination object per frame
     # costs more than uploading the already planned pointer vectors.
-    if len(sizes) >= 32 and sizes.max() <= _NVCOMP_MAX_FRAME and (lib := _zstd.batch_api()):
+    if len(sizes) >= 32 and sizes.max() <= _NVCOMP_MAX_FRAME and (api := _zstd.batch_api()):
         pool, item = _take_decoder(device.id)
         decode_stream = item[1]
         try:
             decode_stream.wait_event(stream.record())
             with decode_stream:
                 _zstd.decode(
-                    lib, sources, sizes, targets, frame_bytes, _max_decode_bytes(), decode_stream
+                    api, sources, sizes, targets, frame_bytes, _max_decode_bytes(), decode_stream
                 )
         finally:
             pool.put(item)

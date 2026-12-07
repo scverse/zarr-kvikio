@@ -216,10 +216,10 @@ so reads, decoding and copies do not yet overlap across CUDA streams the way a C
 
 The GPU tests pass on NVIDIA Blackwell GPUs (RTX PRO 6000) with these versions, each in at least one tested combination:
 
-  | CUDA              | KvikIO                     | nvCOMP        | zarr-python | Python     |
-  | ----------------- | -------------------------- | ------------- | ----------- | ---------- |
-  | 13 (`[cuda13]`)   | 26.04, 26.06, 26.08, 26.10 | 5.2, 5.3, 6.0 | 3.3, 3.4    | 3.13, 3.14 |
-  | 12.9 (`[cuda12]`) | 26.04, 26.10               | 5.2, 6.0      | 3.3, 3.4    | 3.13       |
+  | CUDA              | KvikIO                     | nvCOMP             | zarr-python | Python     |
+  | ----------------- | -------------------------- | ------------------ | ----------- | ---------- |
+  | 13 (`[cuda13]`)   | 26.04, 26.06, 26.08, 26.10 | 5.2, 5.3, 6.0, 6.1 | 3.3, 3.4    | 3.13, 3.14 |
+  | 12.9 (`[cuda12]`) | 26.04, 26.10               | 5.2, 6.0           | 3.3, 3.4    | 3.13       |
 
 The CPU tests (no GPU stack) also run on Python 3.12 in CI.
 
