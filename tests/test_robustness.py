@@ -715,7 +715,9 @@ if {fault}:
 def test_small_or_unsupported_zstd_batches_use_codec(monkeypatch, length, available):
     called = []
     monkeypatch.setattr(_pipeline, "_check_frame_sizes", lambda *args: None)
-    monkeypatch.setattr(_pipeline._zstd, "batch_api", lambda: object() if available else None)
+    monkeypatch.setattr(
+        _pipeline._zstd, "batch_api", lambda: (object(), 5300) if available else None
+    )
     monkeypatch.setattr(_pipeline, "_decode_into", lambda *args, **kwargs: called.append(args))
     starts = np.arange(length, dtype=np.int64)
     _pipeline._decode_contiguous(
@@ -737,9 +739,10 @@ def test_batched_zstd_reports_frame_errors_and_returns_slot(monkeypatch):
     from zarr_kvikio import _zstd
 
     device = cp.cuda.Device()
-    lib = _zstd.batch_api()
-    if lib is None:
-        pytest.skip("needs the nvCOMP 5 batched Zstd C API")
+    api = _zstd.batch_api()
+    if api is None:
+        pytest.skip("needs the nvCOMP 5.2+ or 6.x batched Zstd C API")
+    lib, _ = api
     zarr_kvikio.release_memory()
     zarr.config.set({"kvikio.max_decode_bytes": 7 * 256, "kvikio.decoders": 1})
     # Bypass the header check to exercise nvCOMP's reported size for a valid shorter frame.
@@ -787,17 +790,26 @@ def test_batched_zstd_reports_frame_errors_and_returns_slot(monkeypatch):
     zarr_kvikio.release_memory()
 
 
+@pytest.mark.parametrize("version", [5300, 6100])
 @pytest.mark.parametrize(
     "error,batches,allocations",
     [(MemoryError, [7, 3, 1], [266, 260, 257]), (ValueError, [7], [266])],
 )
-def test_batched_zstd_workspace_allocation_failure(monkeypatch, error, batches, allocations):
+def test_batched_zstd_workspace_allocation_failure(
+    monkeypatch, version, error, batches, allocations
+):
     from zarr_kvikio import _zstd
 
-    queries, attempts = [], []
+    queries, streams, attempts = [], [], []
 
-    def query(batch, _frame_bytes, _opts, result, _total_bytes):
+    def query_v5(batch, _frame_bytes, _opts, result, _total_bytes):
         queries.append(batch)
+        result._obj.value = batch
+        return 0
+
+    def query_v6(batch, _frame_bytes, _opts, result, _total_bytes, stream_ptr):
+        queries.append(batch)
+        streams.append(stream_ptr)
         result._obj.value = batch
         return 0
 
@@ -806,28 +818,29 @@ def test_batched_zstd_workspace_allocation_failure(monkeypatch, error, batches, 
         raise error("workspace unavailable")
 
     monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(empty=fail, uint8=np.uint8))
+    lib = (
+        SimpleNamespace(nvcompBatchedZstdDecompressGetTempSize=query_v6)
+        if version >= 6000
+        else SimpleNamespace(nvcompBatchedZstdDecompressGetTempSizeAsync=query_v5)
+    )
     frames = np.ones(7, np.uintp)
+    stream = SimpleNamespace(ptr=0xCAFE)
     with pytest.raises(error, match="workspace unavailable"):
-        _zstd.decode(
-            SimpleNamespace(nvcompBatchedZstdDecompressGetTempSizeAsync=query),
-            frames,
-            frames,
-            frames,
-            1,
-            len(frames),
-            None,
-        )
+        _zstd.decode((lib, version), frames, frames, frames, 1, len(frames), stream)
     assert queries == batches
     assert attempts == allocations
+    if version >= 6000:
+        assert streams == [0xCAFE] * len(batches)
 
 
 @needs_gpu
 def test_batched_zstd_decodes_every_frame_after_workspace_retry(monkeypatch):
     from zarr_kvikio import _zstd
 
-    lib = _zstd.batch_api()
-    if lib is None:
-        pytest.skip("needs the nvCOMP 5 batched Zstd C API")
+    api = _zstd.batch_api()
+    if api is None:
+        pytest.skip("needs the nvCOMP 5.2+ or 6.x batched Zstd C API")
+    lib, _ = api
     elements = 1 << 16
     values = np.arange(7 * elements, dtype=np.uint32).reshape(7, elements).view(np.uint8)
     codec = numcodecs.Zstd(level=19)
@@ -855,7 +868,7 @@ def test_batched_zstd_decodes_every_frame_after_workspace_retry(monkeypatch):
     monkeypatch.setattr(cp, "empty", constrained)
     monkeypatch.setattr(lib, "nvcompBatchedZstdDecompressAsync", launch)
     _zstd.decode(
-        lib, sources, sizes, targets, values.shape[1], values.nbytes, cp.cuda.get_current_stream()
+        api, sources, sizes, targets, values.shape[1], values.nbytes, cp.cuda.get_current_stream()
     )
     assert len(attempts) == 2
     workspace_bytes = attempts[-1] - 255
@@ -863,11 +876,21 @@ def test_batched_zstd_decodes_every_frame_after_workspace_retry(monkeypatch):
     np.testing.assert_array_equal(out.get(), values)
 
 
+@pytest.mark.parametrize("loader", ["wheel", "libnvcomp.so.6", "libnvcomp.so.5", "missing"])
 @pytest.mark.parametrize(
-    "version,input_alignment,available", [(4100, 1, False), (5200, 8, False), (5300, 1, True)]
+    "version,input_alignment,available",
+    [
+        (5100, 1, False),
+        (5200, 8, False),
+        (5200, 1, True),
+        (5300, 1, True),
+        (6000, 1, True),
+        (6100, 1, True),
+        (7000, 1, False),
+    ],
 )
 def test_batched_zstd_requires_known_abi_and_unaligned_reads(
-    monkeypatch, version, input_alignment, available
+    monkeypatch, loader, version, input_alignment, available
 ):
     from zarr_kvikio import _zstd
 
@@ -879,12 +902,57 @@ def test_batched_zstd_requires_known_abi_and_unaligned_reads(
         result[:] = [input_alignment, 1, 256]
         return 0
 
+    def temp_size_v5(*args):
+        return 0
+
+    def temp_size_v6(*args):
+        return 0
+
+    def decompress(*args):
+        return 0
+
     lib = SimpleNamespace(
         nvcompGetProperties=properties,
         nvcompBatchedZstdDecompressGetRequiredAlignments=alignments,
-        nvcompBatchedZstdDecompressGetTempSizeAsync=lambda *args: 0,
-        nvcompBatchedZstdDecompressAsync=lambda *args: 0,
+        nvcompBatchedZstdDecompressGetTempSizeAsync=temp_size_v5,
+        nvcompBatchedZstdDecompressGetTempSize=temp_size_v6,
+        nvcompBatchedZstdDecompressAsync=decompress,
     )
-    monkeypatch.setitem(sys.modules, "nvidia.libnvcomp", SimpleNamespace(load_library=lambda: lib))
+    tried = []
+    if loader == "wheel":
+        monkeypatch.setitem(
+            sys.modules, "nvidia.libnvcomp", SimpleNamespace(load_library=lambda: lib)
+        )
+    else:
+
+        def fail_import(_name):
+            raise ImportError("no wheel loader")
+
+        def cdll(soname):
+            tried.append(soname)
+            if soname == loader:
+                return lib
+            raise OSError(f"{soname}: not found")
+
+        monkeypatch.setattr(_zstd.importlib, "import_module", fail_import)
+        monkeypatch.setattr(_zstd.ct, "CDLL", cdll)
     # Query the resolver directly without changing cached results for real GPUs.
-    assert _zstd.batch_api.__wrapped__() is (lib if available else None)
+    result = _zstd.batch_api.__wrapped__()
+    if loader == "missing":
+        assert result is None
+        assert tried == ["libnvcomp.so.6", "libnvcomp.so.5"]
+    elif not available:
+        assert result is None
+    else:
+        assert result == (lib, version)
+        if version >= 6000:
+            assert len(temp_size_v6.argtypes) == 6
+            assert not hasattr(temp_size_v5, "argtypes")
+        else:
+            assert len(temp_size_v5.argtypes) == 5
+            assert not hasattr(temp_size_v6, "argtypes")
+        assert len(decompress.argtypes) == 11
+        if loader == "libnvcomp.so.6":
+            assert tried == ["libnvcomp.so.6"]
+        elif loader == "libnvcomp.so.5":
+            assert tried == ["libnvcomp.so.6", "libnvcomp.so.5"]
